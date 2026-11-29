@@ -1,10 +1,14 @@
 # VoiceSep-server
 
 Android アプリ **VoiceSep**（jp.asro.voicesep）の「サーバーで処理」用バックエンド。
-動画を受け取り、AI（Kim Vocal 2 / MDX-Net、ONNX Runtime CPU）で声と伴奏を分離して返す。
+動画・音声ファイルを受け取り、AI（Kim Vocal 2 / MDX-Net、ONNX Runtime CPU）で声と伴奏を分離して返す。
 API はアプリ側 SPEC.md の設計に準拠し、キュー可視化のための互換拡張
 （追加フィールド + `GET /v1/queue`）を含む。アプリ v0.3.2 以降は待機件数を
 「サーバー待機中：前にN件」と表示できる。
+
+v1.1.0〜: 音声ファイル（mp3 等）も入力できる。音声のみ入力で `format=mp4`
+の場合は、元映像の代わりに ffmpeg の showwaves で生成した波形アニメーション
+動画（1280x720 / 30fps）を映像トラックにして返す（アプリ v0.3.4〜対応）。
 
 ## クイックスタート（デプロイ）
 
@@ -50,7 +54,10 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 3. Kim Vocal 2 (fp32) でボーカルステムを推定（チャンク単位で進捗更新・キャンセル可）
 4. 出力整形: `vocals` = ボーカルステム / `no_vocals` = mix − 1.009 × ボーカル
 5. フォーマット変換: wav はそのまま / mp3 は libmp3lame 192kbps /
-   mp4 は元動画の映像（コピー）+ AAC 音声で再多重化
+   mp4 は元動画の映像（コピー）+ AAC 音声で再多重化。入力が音声のみの
+   場合は、ffmpeg の showwaves（mode=cline / scale=sqrt、1280x720 / 30fps）
+   で生成した波形アニメーション動画を映像にする（カバーアート等の
+   attached_pic は映像とみなさない）
 
 推論は **CPU のみ**。ONNX Runtime の intraOp スレッドに全コアを使い、
 ワーカーは 1 件ずつ FIFO で処理する（GPU は使わない: 対象機の GTX 660 Ti は
@@ -63,8 +70,9 @@ Kepler 世代で現行 PyTorch / ONNX Runtime CUDA が対応外のため）。
 `{"error": {"code": ..., "message": ...}}` 形式で、日本語メッセージ付き。
 
 ### POST /v1/separate/jobs
-multipart/form-data: `file`（必須）, `type` = `music|speech`（必須）,
+multipart/form-data: `file`（動画または音声ファイル、必須）, `type` = `music|speech`（必須）,
 `output` = `vocals|no_vocals`（必須）, `format` = `mp4|wav|mp3`（省略時 mp4）。
+音声のみ入力 + `format=mp4` では波形アニメーション動画が返る（v1.1.0〜）。
 → `202 {"job_id": "sep_...", "status": "queued", "progress": 0, "jobs_ahead": 0, "queue_position": 1}`
 
 ### GET /v1/separate/jobs/{id}

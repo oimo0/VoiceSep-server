@@ -16,6 +16,9 @@ API はアプリの SPEC.md に準拠 (非同期ジョブ方式)。キュー可�
     FIFO キューを 1 件ずつ処理する。ORT の intraOp スレッドは全コア使用。
   - 標準ライブラリ + numpy + onnxruntime だけで動く (Web フレームワークなし)。
     動画の音声抽出 / MP3 化 / MP4 再多重化は ffmpeg CLI を使う。
+  - 音声ファイル (mp3 等) も入力できる。音声のみ入力で format=mp4 の場合は、
+    元映像の代わりに ffmpeg の showwaves で生成した波形アニメーション動画
+    (1280x720 / 30fps) を映像トラックにする (v1.1.0〜)。
   - 不要ファイルは即削除する (README の「クリーンアップ方針」参照)。
 
 設定は環境変数または同ディレクトリの .env で行う (.env.example 参照)。
@@ -38,7 +41,7 @@ from urllib.parse import urlparse
 import separation
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 
 
 # ---------- 設定 ----------
@@ -221,6 +224,31 @@ def _run_ffmpeg(job, args, what):
         raise JobError("ffmpeg_failed", what + "に失敗しました")
 
 
+def _probe_has_video(path):
+    """実映像ストリームがあるかを返す。
+
+    MP3 のカバーアート等の attached_pic は映像とみなさない (音声のみ入力として
+    扱い、波形動画を生成する)。判定できない場合は False (音声のみ扱い)。
+    """
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_type:stream_disposition=attached_pic",
+             "-of", "json", path],
+            capture_output=True, timeout=60)
+        if out.returncode != 0:
+            return False
+        for s in json.loads(out.stdout).get("streams", []):
+            if s.get("codec_type") != "video":
+                continue
+            if (s.get("disposition") or {}).get("attached_pic"):
+                continue
+            return True
+        return False
+    except Exception:
+        return False
+
+
 def _probe_duration(path):
     """ffprobe で長さ (秒) を返す。ffprobe が無い / 読めない場合は None。"""
     try:
@@ -314,14 +342,29 @@ def _process_job(job):
         _run_ffmpeg(job, ["-i", sep_wav, "-codec:a", "libmp3lame",
                           "-b:a", "192k", result_path], "MP3 への変換")
         os.remove(sep_wav)
-    else:  # mp4: 元動画の映像と再多重化 (映像はコピー、音声は AAC 化)
-        _run_ffmpeg(job, ["-i", input_path, "-i", sep_wav,
-                          "-map", "0:v:0", "-map", "1:a:0",
-                          "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                          "-shortest", result_path], "動画への書き戻し")
+    else:  # mp4
+        if _probe_has_video(input_path):
+            # 元動画の映像と再多重化 (映像はコピー、音声は AAC 化)
+            _run_ffmpeg(job, ["-i", input_path, "-i", sep_wav,
+                              "-map", "0:v:0", "-map", "1:a:0",
+                              "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                              "-shortest", result_path], "動画への書き戻し")
+        else:
+            # 音声のみ入力: 分離後音声の波形アニメーション動画を生成する。
+            # showwaves (cline = 中央基準の波形、sqrt スケールで小さい音も見える)
+            # が暗背景に波形を描く。映像と音声は同じ sep_wav 由来なので長さは一致。
+            _run_ffmpeg(job, ["-i", sep_wav,
+                              "-filter_complex",
+                              "[0:a]asplit=2[ain][aw];"
+                              "[aw]showwaves=s=1280x720:mode=cline:rate=30:"
+                              "scale=sqrt:colors=0x4FC3F7,format=yuv420p[v]",
+                              "-map", "[v]", "-map", "[ain]",
+                              "-c:v", "libx264", "-preset", "veryfast",
+                              "-c:a", "aac", "-b:a", "192k",
+                              result_path], "波形動画の生成")
         os.remove(sep_wav)
         try:
-            os.remove(input_path)  # 多重化が済んだので入力は即削除
+            os.remove(input_path)  # 多重化/生成が済んだので入力は即削除
         except OSError:
             pass
     shutil.rmtree(work_dir, ignore_errors=True)
@@ -846,7 +889,7 @@ class Handler(BaseHTTPRequestHandler):
                               "メディアファイルとして読み取れませんでした"))
             if dur > MAX_DURATION_SEC:
                 fail(ApiError(400, "invalid_parameter",
-                              "動画が長すぎます（上限は約 %d 分です）"
+                              "ファイルが長すぎます（上限は約 %d 分です）"
                               % int(MAX_DURATION_SEC // 60)))
 
         with STORE.cond:
